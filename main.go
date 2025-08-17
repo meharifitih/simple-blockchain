@@ -2,17 +2,20 @@ package main
 
 import (
 	"crypto/md5"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"time"
 
 	"github.com/gorilla/mux"
 )
 
 type Block struct {
-	Pos       string
+	Pos       int
 	Data      BookCheckout
 	TimeStamp string
 	Hash      string
@@ -35,10 +38,73 @@ type Book struct {
 }
 
 type Blockchain struct {
-	blocks *[]Block
+	blocks []*Block
 }
 
 var BlockChain *Blockchain
+
+func (b *Block) generateHash() {
+	bytes, _ := json.Marshal(b.Data)
+
+	data := string(b.Pos) + b.TimeStamp + string(bytes) + b.PrevHash
+
+	has := sha256.New()
+	has.Write([]byte(data))
+	b.Hash = hex.EncodeToString(has.Sum(nil))
+}
+
+func CreateBlock(pervBlock *Block, checkoutItem BookCheckout) *Block {
+	block := &Block{}
+	block.Pos = pervBlock.Pos + 1
+	block.TimeStamp = time.Now().String()
+	block.PrevHash = pervBlock.Hash
+	block.generateHash()
+
+	return block
+}
+
+func (bc *Blockchain) AddBlock(data BookCheckout) {
+	prevBlock := bc.blocks[len(bc.blocks)-1]
+	block := CreateBlock(prevBlock, data)
+
+	if validBlock(prevBlock, block) {
+		bc.blocks = append(bc.blocks, block)
+	}
+}
+
+func validBlock(prevBlock, block *Block) bool {
+	if prevBlock.Hash != block.PrevHash {
+		return false
+	}
+
+	if !block.validateHash(block.Hash) {
+		return false
+	}
+
+	if prevBlock.Pos+1 != block.Pos {
+		return false
+	}
+
+	return true
+}
+
+func (b *Block) validateHash(hash string) bool {
+	b.generateHash()
+
+	return b.Hash == hash
+}
+
+func writeBlock(w http.ResponseWriter, r *http.Request) {
+	var checkoutItem BookCheckout
+
+	if err := json.NewDecoder(r.Body).Decode(&checkoutItem); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		log.Printf("could not write block: %v", err)
+		w.Write([]byte("could not write block"))
+	}
+
+	BlockChain.AddBlock(checkoutItem)
+}
 
 func newBook(w http.ResponseWriter, r *http.Request) {
 	var book Book
@@ -64,13 +130,44 @@ func newBook(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	w.Write(res)
 }
+func GenesisBlock() *Block {
+	return CreateBlock(&Block{}, BookCheckout{IsGenesis: true})
+}
+
+func NewBlockChain() *Blockchain {
+	return &Blockchain{[]*Block{GenesisBlock()}}
+}
+
+func getBlockChain(w http.ResponseWriter, r *http.Request) {
+	jbytes, err := json.MarshalIndent(BlockChain.blocks, "", " ")
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(err)
+		return
+	}
+
+	// io.Writer.Write(w, jbytes)
+	io.WriteString(w, string(jbytes))
+}
 
 func main() {
+	BlockChain = NewBlockChain()
+
 	r := mux.NewRouter()
 
 	r.HandleFunc("/", getBlockChain).Methods("GET")
 	r.HandleFunc("/", writeBlock).Methods("POST")
 	r.HandleFunc("/new", newBook).Methods("POST")
+
+	go func() {
+		for _, block := range BlockChain.blocks {
+			fmt.Printf("Prev hash: %x", block.PrevHash)
+			bytes, _ := json.MarshalIndent(block.Data, "", " ")
+			fmt.Printf("Data: %v", string(bytes))
+			fmt.Printf("Hash: %x", block.Hash)
+			fmt.Println()
+		}
+	}()
 
 	log.Println("Listening on post 3000")
 	log.Fatal(http.ListenAndServe(":3000", r))
